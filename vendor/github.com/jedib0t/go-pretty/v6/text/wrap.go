@@ -2,6 +2,7 @@ package text
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 // WrapHard wraps a string to the given length using a newline. Handles strings
@@ -13,7 +14,10 @@ func WrapHard(str string, wrapLen int) string {
 	if wrapLen <= 0 {
 		return ""
 	}
-	str = strings.ReplaceAll(str, "\t", "    ")
+	if strings.Contains(str, escapeStartConcealOSI) {
+		return wrapHyperlinks(str, wrapLen, false, false)
+	}
+	str = expandTabs(str)
 	sLen := StringWidthWithoutEscSequences(str)
 	if sLen <= wrapLen {
 		return str
@@ -21,7 +25,7 @@ func WrapHard(str string, wrapLen int) string {
 
 	out := &strings.Builder{}
 	out.Grow(sLen + (sLen / wrapLen))
-	for idx, paragraph := range strings.Split(str, "\n\n") {
+	for idx, paragraph := range splitParagraphs(str, "\n\n") {
 		if idx > 0 {
 			out.WriteString("\n\n")
 		}
@@ -41,7 +45,10 @@ func WrapSoft(str string, wrapLen int) string {
 	if wrapLen <= 0 {
 		return ""
 	}
-	str = strings.ReplaceAll(str, "\t", "    ")
+	if strings.Contains(str, escapeStartConcealOSI) {
+		return wrapHyperlinks(str, wrapLen, true, false)
+	}
+	str = expandTabs(str)
 	sLen := StringWidthWithoutEscSequences(str)
 	if sLen <= wrapLen {
 		return str
@@ -49,7 +56,7 @@ func WrapSoft(str string, wrapLen int) string {
 
 	out := &strings.Builder{}
 	out.Grow(sLen + (sLen / wrapLen))
-	for idx, paragraph := range strings.Split(str, "\n\n") {
+	for idx, paragraph := range splitParagraphs(str, "\n\n") {
 		if idx > 0 {
 			out.WriteString("\n\n")
 		}
@@ -68,7 +75,10 @@ func WrapText(str string, wrapLen int) string {
 	if wrapLen <= 0 {
 		return ""
 	}
-	str = strings.ReplaceAll(str, "\t", "    ")
+	if strings.Contains(str, escapeStartConcealOSI) {
+		return wrapHyperlinks(str, wrapLen, false, true)
+	}
+	str = expandTabs(str)
 	sLen := StringWidthWithoutEscSequences(str)
 	if sLen <= wrapLen {
 		return str
@@ -76,7 +86,7 @@ func WrapText(str string, wrapLen int) string {
 
 	out := &strings.Builder{}
 	out.Grow(sLen + (sLen / wrapLen))
-	for idx, line := range strings.Split(str, "\n") {
+	for idx, line := range splitParagraphs(str, "\n") {
 		if idx > 0 {
 			out.WriteString("\n")
 		}
@@ -86,10 +96,13 @@ func WrapText(str string, wrapLen int) string {
 	return out.String()
 }
 
-func appendChar(char rune, wrapLen int, lineLen *int, inEscSeq bool, lastSeenEscSeq string, out *strings.Builder) {
-	// handle reaching the end of the line as dictated by wrapLen or by finding
-	// a newline character
-	if (*lineLen >= wrapLen && !inEscSeq && char != '\n') || (char == '\n') {
+// appendCluster writes a grapheme cluster out, on a new line if it does not fit
+// in what is left of the current one.
+func appendCluster(cluster string, clusterWidth int, wrapLen int, lineLen *int, lastSeenEscSeq string, out *strings.Builder) {
+	// a cluster that would overflow the line is moved to the next line, unless
+	// the line is empty (it can never fit, so it is placed on a line of its
+	// own)
+	if *lineLen > 0 && *lineLen+clusterWidth > wrapLen {
 		if lastSeenEscSeq != "" {
 			// terminate escape sequence and the line; and restart the escape
 			// sequence in the next line
@@ -104,37 +117,78 @@ func appendChar(char rune, wrapLen int, lineLen *int, inEscSeq bool, lastSeenEsc
 		*lineLen = 0
 	}
 
-	// if the rune is not a new line, output it
-	if char != '\n' {
+	for _, char := range cluster {
 		out.WriteRune(char)
-
-		// increment the line index if not in the middle of an escape sequence
-		if !inEscSeq {
-			*lineLen += RuneWidth(char)
-		}
 	}
+	*lineLen += clusterWidth
 }
 
 func appendWord(word string, lineIdx *int, lastSeenEscSeq string, wrapLen int, out *strings.Builder) {
-	inEscSeq := false
-	for _, char := range word {
-		if char == EscapeStartRune {
-			inEscSeq = true
-			lastSeenEscSeq = ""
-		}
-		if inEscSeq && len(lastSeenEscSeq) < escSeqMaxLength {
-			lastSeenEscSeq += string(char)
+	esp, escSeq := EscSeqParser{skipParse: true}, ""
+	for idx := 0; idx < len(word); {
+		// escape sequences are written out as they are, a rune at a time
+		if esp.InSequence() || word[idx] == byte(EscapeStartRune) {
+			char, size := utf8.DecodeRuneInString(word[idx:])
+			if !esp.InSequence() || char == EscapeStartRune {
+				// an ESC starts a sequence, and starts over inside one; one
+				// that is half of an ST is not in a sequence that sets colors
+				escSeq = ""
+			}
+			if esp.ParseRune(char) {
+				idx += size
+				if len(escSeq) < escSeqMaxLength {
+					escSeq += string(char)
+				}
+				out.WriteRune(char)
+				if !esp.InSequence() {
+					lastSeenEscSeq = escSeqInForce(escSeq, lastSeenEscSeq)
+				}
+				continue
+			}
+			// the rune is text: the escape sequence was over without it
 		}
 
-		appendChar(char, wrapLen, lineIdx, inEscSeq, lastSeenEscSeq, out)
-
-		if inEscSeq && char == EscapeStopRune {
-			inEscSeq = false
+		// text is written out a grapheme cluster at a time, so that a cluster
+		// (like an emoji with a skin tone) is not split between two lines
+		size, clusterWidth := 1, 0
+		if idx+1 < len(word) && word[idx] < utf8.RuneSelf && word[idx+1] < utf8.RuneSelf {
+			// hot path: an ASCII character followed by another one is always
+			// a cluster of its own; see isStandaloneRune
+			clusterWidth = RuneWidth(rune(word[idx]))
+		} else {
+			size, clusterWidth = wrapCluster(word[idx:], wrapLen)
 		}
-		if lastSeenEscSeq == EscapeReset {
-			lastSeenEscSeq = ""
-		}
+		appendCluster(word[idx:idx+size], clusterWidth, wrapLen, lineIdx, lastSeenEscSeq, out)
+		idx += size
 	}
+}
+
+// escSeqInForce returns the escape sequence to restart on every new line, now
+// that the given escape sequence has been written out. A sequence that sets
+// colors or attributes remains in force for the text after it, and replaces
+// the one that was in force. Any other sequence (moving the cursor, erasing
+// the line, ...) is done once it has been written out, and changes nothing.
+func escSeqInForce(escSeq string, lastSeenEscSeq string) string {
+	if !strings.HasPrefix(escSeq, EscapeStartCSI) || !strings.HasSuffix(escSeq, EscapeStopCSI) {
+		return lastSeenEscSeq
+	}
+	if escSeq == EscapeReset {
+		return ""
+	}
+	return escSeq
+}
+
+// wrapCluster returns the size in bytes and the display width of the grapheme
+// cluster at the beginning of str, which must not be empty. A cluster that is
+// wider than a whole line has to be split to keep to wrapLen; all that is
+// returned of such a cluster is its first rune.
+func wrapCluster(str string, wrapLen int) (int, int) {
+	size, clusterWidth := trimCluster(str)
+	if clusterWidth > wrapLen {
+		char, charSize := utf8.DecodeRuneInString(str)
+		return charSize, RuneWidth(char)
+	}
+	return size, clusterWidth
 }
 
 func terminateLine(wrapLen int, lineLen *int, lastSeenEscSeq string, out *strings.Builder) {
@@ -159,7 +213,7 @@ func terminateOutput(lastSeenEscSeq string, out *strings.Builder) {
 func wrapHard(paragraph string, wrapLen int, out *strings.Builder) {
 	esp := EscSeqParser{}
 	lineLen, lastSeenEscSeq := 0, ""
-	words := strings.Fields(paragraph)
+	words := fieldsWithEscSeqs(paragraph)
 	for wordIdx, word := range words {
 		if openEscSeq := esp.ParseString(word); openEscSeq != "" {
 			lastSeenEscSeq = openEscSeq
@@ -178,7 +232,7 @@ func wrapHard(paragraph string, wrapLen int, out *strings.Builder) {
 		}
 
 		// end of line; but more words incoming
-		if lineLen == wrapLen && wordIdx < len(words)-1 {
+		if lineLen >= wrapLen && wordIdx < len(words)-1 {
 			terminateLine(wrapLen, &lineLen, lastSeenEscSeq, out)
 		}
 	}
@@ -188,7 +242,7 @@ func wrapHard(paragraph string, wrapLen int, out *strings.Builder) {
 func wrapSoft(paragraph string, wrapLen int, out *strings.Builder) {
 	esp := EscSeqParser{}
 	lineLen, lastSeenEscSeq := 0, ""
-	words := strings.Fields(paragraph)
+	words := fieldsWithEscSeqs(paragraph)
 	for wordIdx, word := range words {
 		if openEscSeq := esp.ParseString(word); openEscSeq != "" {
 			lastSeenEscSeq = openEscSeq
@@ -205,7 +259,7 @@ func wrapSoft(paragraph string, wrapLen int, out *strings.Builder) {
 		}
 
 		// end of line; but more words incoming
-		if lineLen == wrapLen && wordIdx < len(words)-1 {
+		if lineLen >= wrapLen && wordIdx < len(words)-1 {
 			terminateLine(wrapLen, &lineLen, lastSeenEscSeq, out)
 		}
 	}

@@ -32,6 +32,8 @@ type Table struct {
 	directionModifier string
 	// firstRowOfPage tells if the renderer is on the first row of a page?
 	firstRowOfPage bool
+	// pendingPageBreak waits for a retained line before starting another page.
+	pendingPageBreak bool
 	// htmlCSSClass stores the HTML CSS Class to use on the <table> node
 	htmlCSSClass string
 	// indexColumn stores the number of the column considered as the "index"
@@ -235,6 +237,7 @@ func (t *Table) Pager(opts ...PagerOption) Pager {
 	t.Style().Box.PageSeparator = tempPageSep
 	// render
 	t.pager.pages = strings.Split(t.Render(), tempPageSep)
+	t.pager.index = 0
 
 	return &t.pager
 }
@@ -260,7 +263,7 @@ func (t *Table) ResetRows() {
 // output) when rendered as a table. Rows that are longer than this limit will
 // be "snipped" to the length. Length has to be a positive value to take effect.
 //
-// Deprecated: in favor if Style().Size.WidthMax
+// Deprecated: in favor of Style().Size.WidthMax
 func (t *Table) SetAllowedRowLength(length int) {
 	t.allowedRowLength = length
 }
@@ -822,9 +825,13 @@ func (t *Table) estimatedRenderLength() int {
 func (t *Table) render(out *strings.Builder) string {
 	outStr := out.String()
 	if t.suppressTrailingSpaces {
+		isTrailingSpace := unicode.IsSpace
+		if t.renderMode == renderModeTSV {
+			isTrailingSpace = tsvIsTrailingSpace
+		}
 		var trimmed []string
 		for _, line := range strings.Split(outStr, "\n") {
-			trimmed = append(trimmed, strings.TrimRightFunc(line, unicode.IsSpace))
+			trimmed = append(trimmed, strings.TrimRightFunc(line, isTrailingSpace))
 		}
 		outStr = strings.Join(trimmed, "\n")
 	}
@@ -961,8 +968,16 @@ func (t *Table) wrapCell(colIdx int, colStr string) string {
 func (t *Table) wrapRow(row rowStr, hint renderHint) (int, rowStr) {
 	colMaxLines := 0
 	rowWrapped := make(rowStr, len(row))
+	var mci mergedColumnIndices
+	if hint.isHeaderRow || hint.isFooterRow {
+		mci = t.getMergedColumnIndices(row, hint)
+	}
 	for colIdx, colStr := range row {
-		rowWrapped[colIdx] = t.wrapCell(colIdx, colStr)
+		if t.shouldWrapHeaderFooter(colIdx, hint, mci) {
+			rowWrapped[colIdx] = text.WrapSoft(colStr, t.maxColumnLengths[colIdx])
+		} else {
+			rowWrapped[colIdx] = t.wrapCell(colIdx, colStr)
+		}
 		// a cell that is being merged into the one above renders empty in this
 		// row, so its (possibly wrapped) height must not stretch the row and
 		// leave blank lines trailing the merged content; see issue #261
@@ -1016,7 +1031,8 @@ func (t *Table) shouldInterleaveVerticalMerge(hint renderHint) bool {
 // carry the same config and each add just one line, so they slot into the
 // wrapped height of the merged cell(s) spanning them.
 func (t *Table) verticalMergeGroupEnd(rows []rowStr, start int) int {
-	if !t.rowVerticallyStackable(rows[start]) {
+	// a block's horizontal merges follow its first row, hiding later values
+	if t.rowsConfigMap[start].AutoMerge || !t.rowVerticallyStackable(rows[start]) {
 		return start + 1
 	}
 	end := start + 1
@@ -1084,8 +1100,10 @@ func (t *Table) cellWraps(colIdx int, colStr string) bool {
 // combineVerticalMergeGroup collapses rows[start:end] into a single row. A
 // merged column that never changes keeps its single (spanning) value; every
 // other column stacks the rows' values one below the other, blanking a merged
-// value that repeats so it still reads as one vertically merged cell.
-func (t *Table) combineVerticalMergeGroup(rows []rowStr, start, end int) rowStr {
+// value that repeats so it still reads as one vertically merged cell. It
+// returns false if a value would not show up on the line of its own row, in
+// which case the rows have to be rendered one by one.
+func (t *Table) combineVerticalMergeGroup(rows []rowStr, start, end int) (rowStr, bool) {
 	combined := make(rowStr, t.numColumns)
 	for colIdx := 0; colIdx < t.numColumns; colIdx++ {
 		if t.columnConfigMap[colIdx].AutoMerge && t.mergedColumnIsConstant(rows, start, end, colIdx) {
@@ -1093,6 +1111,14 @@ func (t *Table) combineVerticalMergeGroup(rows []rowStr, start, end int) rowStr 
 				combined[colIdx] = rows[start][colIdx]
 			}
 			continue
+		}
+		// VAlignMiddle and VAlignBottom would shift values onto other rows' lines
+		if t.getVAlign(colIdx, renderHint{}) > text.VAlignTop {
+			return nil, false
+		}
+		// a column merged into the row above renders blank for the whole block
+		if t.shouldMergeCellsVerticallyAbove(colIdx, renderHint{rowNumber: start + 1}) {
+			return nil, false
 		}
 		lines := make([]string, 0, end-start)
 		prevCell := ""
@@ -1109,8 +1135,12 @@ func (t *Table) combineVerticalMergeGroup(rows []rowStr, start, end int) rowStr 
 			lines = append(lines, line)
 		}
 		combined[colIdx] = strings.Join(lines, "\n")
+		// enforcers like text.WrapSoft treat the stacked values as one text
+		if t.wrapCell(colIdx, combined[colIdx]) != combined[colIdx] {
+			return nil, false
+		}
 	}
-	return combined
+	return combined, true
 }
 
 // mergedColumnIsConstant reports whether a merged column holds the same value
@@ -1130,4 +1160,26 @@ func (t *Table) mergedColumnIsConstant(rows []rowStr, start, end, colIdx int) bo
 		}
 	}
 	return true
+}
+
+// shouldWrapHeaderFooter reports whether the Header/Footer cell in the column
+// should wrap to the column width instead of setting it (see
+// ColumnConfig.WrapHeaderFooter). Cells merged horizontally with others span
+// more than one column, and are left alone.
+func (t *Table) shouldWrapHeaderFooter(colIdx int, hint renderHint, mci mergedColumnIndices) bool {
+	return (hint.isHeaderRow || hint.isFooterRow) && !hint.isAutoIndexRow &&
+		t.renderMode == renderModeDefault &&
+		t.columnConfigMap[colIdx].WrapHeaderFooter && !mci.contains(colIdx)
+}
+
+// longestWordLen returns the width of the longest word in the string, ignoring
+// any escape sequences.
+func longestWordLen(str string) int {
+	longest := 0
+	for _, word := range strings.Fields(str) {
+		if wordLen := text.StringWidthWithoutEscSequences(word); wordLen > longest {
+			longest = wordLen
+		}
+	}
+	return longest
 }
