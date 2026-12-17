@@ -292,7 +292,7 @@ func (s *NomadService) processDynamicPorts(taskGroup *api.TaskGroup, allocation 
 
 	for _, port := range taskGroup.Networks[0].DynamicPorts {
 		if port.To != 0 {
-			for _, allocPort := range allocation.Resources.Networks[0].DynamicPorts {
+			for _, allocPort := range allocation.AllocatedResources.Shared.Networks[0].DynamicPorts {
 				if allocPort.Label == port.Label {
 					data.servicePorts = append(data.servicePorts, generated.ServiceUrl{
 						Service: *job.Name + "-" + port.Label,
